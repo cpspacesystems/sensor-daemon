@@ -68,10 +68,30 @@ impl Bmp390 {
     pub fn read(&mut self) -> io::Result<Bmp390Frame> {
         let mut wr_bus = self.bus.write().expect("Lock should never be poisoned");
 
+        let err = read_register(&mut wr_bus, self.address, Register::ErrReg)?;
+        let status = read_register(&mut wr_bus, self.address, Register::Status)?;
+        let power = read_register(&mut wr_bus, self.address, Register::PwrCtrl)?;
+        let osr = read_register(&mut wr_bus, self.address, Register::Osr)?;
+        let odr = read_register(&mut wr_bus, self.address, Register::Odr)?;
+
+        eprintln!(
+            "BMP {:?}: ERR={:#04x} STATUS={:#04x} PWR={:#04x} OSR={:#04x} ODR={:#04x}",
+            self.address, err, status, power, osr, odr
+        );
+
+
         // Order here is important, the tempurature compensation records a value which is used in
         // the pressure compensation.
-        let raw_temp = read_data(&mut wr_bus, self.address, REGS_TEMPURATURE)?;
-        let raw_pressure = read_data(&mut wr_bus, self.address, REGS_PRESSURE)?;
+        // Read both channels in one burst so pressure and temperature belong to the same
+        // conversion. The BMP390 updates the output registers as a group.
+        let mut data = [0u8; 6];
+        wr_bus.read_register(self.address, Register::Data0 as _, &mut data)?;
+        let raw_pressure = u32::from(data[0])
+            | (u32::from(data[1]) << 8)
+            | (u32::from(data[2]) << 16);
+        let raw_temp = u32::from(data[3])
+            | (u32::from(data[4]) << 8)
+            | (u32::from(data[5]) << 16);
 
         mem::drop(wr_bus);
 
@@ -91,7 +111,7 @@ impl Bmp390 {
         pressure: Oversampling,
         tempurature: Oversampling,
     ) -> io::Result<Self> {
-        self.set_oversampling(tempurature, pressure)?;
+        self.set_oversampling(pressure, tempurature)?;
         Ok(self)
     }
 
@@ -106,7 +126,11 @@ impl Bmp390 {
     ) -> io::Result<()> {
         let data = 0u8 | pressure as u8 | ((tempurature as u8) << 3);
         let mut wr_bus = self.bus.write().expect("Lock should never be poisoned");
-        write_register(&mut wr_bus, self.address, Register::Osr, data)
+
+        // Configuration registers should be changed while the device is in sleep mode.
+        write_register(&mut wr_bus, self.address, Register::PwrCtrl, 0x03)?;
+        write_register(&mut wr_bus, self.address, Register::Osr, data)?;
+        write_register(&mut wr_bus, self.address, Register::PwrCtrl, 0x33)
     }
 }
 
@@ -327,8 +351,12 @@ fn setup(bus: &mut i2c::Bus, sdo_vddio: bool) -> io::Result<i2c::Address> {
         ));
     }
 
-    // enable measurement
-    bus.write(addr, &mut [Register::PwrCtrl as _, 0x3B])?;
+    // Configure the sensor while in sleep mode, then enable pressure and temperature in normal
+    // mode. 0x3B sets a reserved PWR_CTRL bit; use the documented 0x33 value instead.
+    write_register(bus, addr, Register::PwrCtrl, 0x03)?;
+    write_register(bus, addr, Register::Odr, 0x02)?;
+    write_register(bus, addr, Register::Osr, 0x02)?;
+    write_register(bus, addr, Register::PwrCtrl, 0x33)?;
 
     Ok(addr)
 }
